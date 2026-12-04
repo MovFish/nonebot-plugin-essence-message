@@ -1,5 +1,6 @@
 import asyncio
 import json
+from collections.abc import AsyncIterator
 from pathlib import Path
 from time import time
 from nonebot.adapters.onebot.v11.bot import Bot
@@ -334,13 +335,51 @@ class SendMsg:
     async def get_name(self, id: int) -> str:
         return await get_name(self.db, self.bot, self.group_id, id)
 
-    async def get_msg(self) -> Message:
+    async def get_msg(self, *, prefix: str = "") -> Message:
         messages = self.data.children if self.data.type == "group" else [self.data]
-        return await self._render(messages, self.depth)
-
-    async def _render(self, messages: list[Msg], depth: int) -> Message:
-        result = Message()
+        result = Message(MessageSegment.text(prefix)) if prefix else Message()
+        depth = self.depth
+        line_start = not prefix or prefix.endswith("\n")
+        after_reply = False
         database_dir = Path(self.db.db_path).parent
+        async for part in self._segments(messages, self.depth, database_dir):
+            if part is None:
+                after_reply = True
+                continue
+            level, segment = part
+            text = segment.data["text"] if segment.type == "text" else None
+            if text == "":
+                continue
+            if (after_reply or level != depth) and not line_start:
+                if text is None or not text.startswith("\n"):
+                    result.append(MessageSegment.text("\n"))
+                    line_start = True
+            depth = level
+            after_reply = False
+            if depth == 0:
+                result.append(segment)
+                line_start = text is not None and text.endswith("\n")
+            elif text is None:
+                if line_start:
+                    result.append(MessageSegment.text(">" * depth + " "))
+                result.append(segment)
+                line_start = False
+            else:
+                quote = ">" * depth + " "
+                for index, line in enumerate(text.split("\n")):
+                    if index:
+                        result.append(MessageSegment.text("\n"))
+                        line_start = True
+                    if line:
+                        result.append(
+                            MessageSegment.text(quote + line if line_start else line)
+                        )
+                        line_start = False
+        return result
+
+    async def _segments(
+        self, messages: list[Msg], depth: int, database_dir: Path
+    ) -> AsyncIterator[tuple[int, MessageSegment] | None]:
         for message in messages:
             if message.type == "at":
                 qq = message.data.get("qq", 0)
@@ -351,27 +390,31 @@ class SendMsg:
                         name = await self.get_name(int(qq))
                     except (TypeError, ValueError):
                         name = str(message.data.get("name", qq))
-                result += MessageSegment.text(f"@{name} ")
+                yield depth, MessageSegment.text(f"@{name} ")
             elif message.type == "image":
                 source = resolve_media_source(message.data, database_dir)
                 if source is not None:
-                    result += MessageSegment.image(file=source, cache=False)
+                    yield depth, MessageSegment.image(file=source, cache=False)
             elif message.type == "record":
                 source = resolve_media_source(message.data, database_dir)
                 if source is not None:
-                    result += MessageSegment.record(file=source)
+                    yield depth, MessageSegment.record(file=source)
             elif message.type == "video":
                 continue
             elif message.type == "text":
-                result += MessageSegment.text(str(message.data.get("text", "")))
+                text = str(message.data.get("text", ""))
+                if text:
+                    yield depth, MessageSegment.text(text)
             elif message.type == "reply":
-                quoted = await self._render(message.children, depth + 1)
-                if quoted:
-                    if result:
-                        result += MessageSegment.text("\n")
-                    result += MessageSegment.text(">" * (depth + 1) + " ")
-                    result += quoted
-                    result += MessageSegment.text("\n")
+                has_quote = False
+                async for part in self._segments(
+                    message.children, depth + 1, database_dir
+                ):
+                    has_quote = True
+                    yield part
+                if has_quote:
+                    # Adjacent replies also start new lines at the same depth.
+                    yield None
             elif message.type in {"node", "forward"} and message.children:
                 sender = message.data.get("nickname")
                 if not isinstance(sender, str):
@@ -382,17 +425,17 @@ class SendMsg:
                         else None
                     )
                 if sender:
-                    result += MessageSegment.text(f"\n{sender}: ")
-                result += await self._render(message.children, depth + 1)
+                    yield depth, MessageSegment.text(f"\n{sender}: ")
+                async for part in self._segments(message.children, depth, database_dir):
+                    yield part
             elif message.type == "face":
                 try:
                     face_id = int(message.data.get("id", 0))
                 except (TypeError, ValueError):
                     continue
-                result += MessageSegment.face(face_id)
+                yield depth, MessageSegment.face(face_id)
             else:
-                result += MessageSegment(type=message.type, data=message.data)
-        return result
+                yield depth, MessageSegment(type=message.type, data=message.data)
 
 
 async def render_query_entry(
@@ -412,10 +455,7 @@ async def render_query_entry(
         bot,
         group_id,
     )
-    result = Message()
-    if include_name:
-        result += MessageSegment.text(f"{display_name}:")
-    result += await rendered.get_msg()
+    result = await rendered.get_msg(prefix=f"{display_name}:" if include_name else "")
     result.reduce()
     return display_name, result
 
@@ -475,10 +515,11 @@ async def send_query_results(
     except Exception:
         logger.exception("合并转发发送失败, 降级为普通消息")
         fallback = Message()
-        for index, (_, (name, message)) in enumerate(zip(rows, rendered)):
+        for index, (row, (name, message)) in enumerate(zip(rows, rendered)):
             if index:
                 fallback += MessageSegment.text("\n\n")
-            fallback += MessageSegment.text(f"{name}:")
+            separator = "" if row[4] == "text" else "\n"
+            fallback += MessageSegment.text(f"{name}:{separator}")
             fallback += message
         fallback.reduce()
         await matcher.finish(fallback)
