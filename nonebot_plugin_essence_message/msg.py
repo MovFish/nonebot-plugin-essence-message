@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 
 import httpx
 from nonebot.adapters.onebot.v11.bot import Bot
+from nonebot.adapters.onebot.v11.message import Message
 from nonebot.log import logger
 
 
@@ -133,6 +134,8 @@ class Msg:
         bot: Bot,
         image_dir: Path,
         database_dir: Path,
+        *,
+        require_complete: bool = False,
     ) -> "Msg":
         async with httpx.AsyncClient(
             follow_redirects=True,
@@ -146,6 +149,7 @@ class Msg:
                 database_dir,
                 visited_replies=set(),
                 depth=0,
+                require_complete=require_complete,
             )
         return children[0] if len(children) == 1 else cls("group", children=children)
 
@@ -159,11 +163,17 @@ class Msg:
         database_dir: Path,
         visited_replies: set[str],
         depth: int,
+        *,
+        require_complete: bool,
     ) -> list["Msg"]:
         if depth > MAX_NESTING_DEPTH:
+            if require_complete:
+                raise ValueError("message nesting exceeds archive depth limit")
             return []
         if isinstance(raw_segments, str):
-            return [cls("text", {"text": raw_segments})]
+            if not require_complete:
+                return [cls("text", {"text": raw_segments})]
+            raw_segments = Message(raw_segments)
         if isinstance(raw_segments, dict):
             raw_segments = [raw_segments]
 
@@ -176,10 +186,14 @@ class Msg:
                 segment_type = raw_segment.type
                 raw_data = raw_segment.data
             if not isinstance(segment_type, str):
+                if require_complete:
+                    raise ValueError("message segment has no type")
                 continue
             data = dict(raw_data) if isinstance(raw_data, dict) else {"raw": raw_data}
 
             children: list[Msg] = []
+            if require_complete and segment_type == "file":
+                raise ValueError("group file contents are not archived")
             if segment_type in {"image", "record", "video"}:
                 source_kind = (
                     "base64"
@@ -197,6 +211,10 @@ class Msg:
                     segment_type,
                 )
                 if content is None:
+                    if require_complete:
+                        raise ValueError(
+                            f"cannot archive {segment_type} segment ({source_kind})"
+                        )
                     logger.warning(
                         "媒体持久化失败, 跳过消息段: type={} source={}",
                         segment_type,
@@ -236,10 +254,18 @@ class Msg:
                             database_dir,
                             visited_replies,
                             depth + 1,
+                            require_complete=require_complete,
                         )
                         _copy_message_metadata(data, replied)
                     except Exception:
+                        if require_complete:
+                            raise
                         children = []
+                    finally:
+                        if require_complete:
+                            visited_replies.remove(reply_key)
+                if require_complete and not any(child.has_content() for child in children):
+                    raise ValueError("cannot archive referenced message")
             elif segment_type in {"node", "forward"}:
                 nested = data.pop("content", None)
                 if nested is None:
@@ -256,6 +282,8 @@ class Msg:
                             forwarded.get("message", forwarded.get("content")),
                         )
                     except Exception:
+                        if require_complete:
+                            raise
                         nested = None
                 children = await cls._from_forward_content(
                     nested,
@@ -265,7 +293,10 @@ class Msg:
                     database_dir,
                     visited_replies,
                     depth + 1,
+                    require_complete=require_complete,
                 )
+                if require_complete and not any(child.has_content() for child in children):
+                    raise ValueError("cannot archive forwarded message")
 
             result.append(cls(segment_type, data, children))
         return result
@@ -280,6 +311,8 @@ class Msg:
         database_dir: Path,
         visited_replies: set[str],
         depth: int,
+        *,
+        require_complete: bool,
     ) -> list["Msg"]:
         if content is None or depth > MAX_NESTING_DEPTH:
             return []
@@ -289,7 +322,9 @@ class Msg:
             else:
                 content = [content]
         if isinstance(content, str):
-            return [cls("text", {"text": content})]
+            if not require_complete:
+                return [cls("text", {"text": content})]
+            content = Message(content)
 
         result: list[Msg] = []
         for item in content:
@@ -312,7 +347,10 @@ class Msg:
                     database_dir,
                     visited_replies,
                     depth,
+                    require_complete=require_complete,
                 )
+                if require_complete and not any(child.has_content() for child in nested):
+                    raise ValueError("cannot archive forwarded node")
                 result.append(cls("node", metadata, nested))
             else:
                 result.extend(
@@ -324,6 +362,7 @@ class Msg:
                         database_dir,
                         visited_replies,
                         depth,
+                        require_complete=require_complete,
                     )
                 )
         return result

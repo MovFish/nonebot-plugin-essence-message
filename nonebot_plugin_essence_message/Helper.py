@@ -1,6 +1,7 @@
 import asyncio
 import json
 from collections.abc import AsyncIterator
+from enum import Enum, auto
 from pathlib import Path
 from time import time
 from nonebot.adapters.onebot.v11.bot import Bot
@@ -160,6 +161,12 @@ class SaveData(TypedDict):
     message_data: str
 
 
+class ArchiveResult(Enum):
+    EMPTY = auto()
+    INSERTED = auto()
+    ALREADY_ARCHIVED = auto()
+
+
 class SaveMsg:
     msg_data: SaveData
     db: DatabaseHandler
@@ -183,12 +190,13 @@ class SaveMsg:
         self.sender_id = sender_id
         self.operator_id = operator_id
 
-    async def add_to_dataset(self):
+    async def add_to_dataset(self, *, require_complete: bool = False) -> ArchiveResult:
         data = await Msg.from_onebot(
             self.msg,
             self.bot,
             Path(self.db.db_path).parent / "img",
             Path(self.db.db_path).parent,
+            require_complete=require_complete,
         )
         data.prune_empty_children()
         data = data.normalize_root()
@@ -198,7 +206,7 @@ class SaveMsg:
                 self.group_id,
                 self.sender_id,
             )
-            return False
+            return ArchiveResult.EMPTY
         self.msg_data = {
             "time": self.timestamp,
             "group_id": self.group_id,
@@ -212,7 +220,7 @@ class SaveMsg:
             await get_name(
                 self.db, self.bot, self.group_id, self.sender_id, False
             )  # 设精更新用户昵称
-        return inserted
+        return ArchiveResult.INSERTED if inserted else ArchiveResult.ALREADY_ARCHIVED
 
     async def del_from_dataset(self):
         data = await Msg.from_onebot(

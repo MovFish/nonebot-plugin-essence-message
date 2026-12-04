@@ -546,11 +546,12 @@ class DatabaseHandler:
         async with aiosqlite.connect(self.db_path, timeout=5) as conn:
             await conn.execute("PRAGMA synchronous=NORMAL;")
             cursor = await conn.execute(
-                """INSERT OR IGNORE INTO essence_data (
+                """INSERT INTO essence_data (
                        time, group_id, sender_id, operator_id,
                        message_type, message_data, content_hash
                    )
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (group_id, sender_id, time, content_hash) DO NOTHING""",
                 (
                     data["time"],
                     data["group_id"],
