@@ -5,11 +5,11 @@ from time import time
 from nonebot.adapters.onebot.v11.bot import Bot
 from nonebot.adapters.onebot.v11 import GroupMessageEvent, NoticeEvent
 from nonebot.adapters.onebot.v11.message import Message
-from typing import Any, Dict, List, Literal, Optional, Protocol, TypedDict, Union
+from typing import Any, ClassVar, Dict, Literal, Optional, Protocol, TypedDict, Union
 from nonebot.adapters.onebot.v11 import MessageSegment
 from nonebot.log import logger
 from nonebot.permission import Permission
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator, model_validator
 
 from .dataset import DatabaseHandler, EssenceRow
 from .msg import Msg, resolve_media_source
@@ -47,56 +47,55 @@ async def whale_essnece_set(
             await bot.delete_essence_msg(message_id=message_id)
 
 
-class GoodEmojiLike(BaseModel):
-    emoji_id: Literal["76"]
+class _EmojiLike(BaseModel):
+    emoji_id: str
     count: int
 
 
-class WhaleEmojiLike(BaseModel):
-    emoji_id: Literal["128051"]
-    count: int
-
-
-class ReactGoodNoticeEvent(NoticeEvent):
+class _GroupReactionNoticeEvent(NoticeEvent):
+    reaction_id: ClassVar[str]
     message_id: int
     group_id: int
     user_id: int
     notice_type: Literal["group_msg_emoji_like"]
     is_add: bool
-    likes: List[GoodEmojiLike]
+    likes: list[_EmojiLike]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_direction(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "is_add" not in data:
+            sub_type = data.get("sub_type")
+            if sub_type in ("add", "remove"):
+                return {**data, "is_add": sub_type == "add"}
+        return data
+
+    @field_validator("likes")
+    @classmethod
+    def _require_matching_emoji(cls, likes: list[_EmojiLike]) -> list[_EmojiLike]:
+        if not any(like.emoji_id == cls.reaction_id for like in likes):
+            raise ValueError(f"notice does not contain emoji {cls.reaction_id}")
+        return likes
 
     @property
     def sub_type(self) -> str:
         return "add" if self.is_add else "remove"
 
-    @property
-    def code(self) -> str:
-        return self.likes[0].emoji_id if self.likes else "76"
+
+class ReactGoodNoticeEvent(_GroupReactionNoticeEvent):
+    reaction_id = "76"
 
     @property
     def count(self) -> int:
-        return self.likes[0].count if self.likes else 0
+        return next(like.count for like in self.likes if like.emoji_id == self.reaction_id)
 
 
-class ReactWhaleNoticeEvent(NoticeEvent):
-    message_id: int
-    user_id: int
-    group_id: int
-    notice_type: Literal["group_msg_emoji_like"]
-    is_add: bool
-    likes: List[WhaleEmojiLike]
+class ReactWhaleNoticeEvent(_GroupReactionNoticeEvent):
+    reaction_id = "128051"
 
     @property
     def operator_id(self) -> int:
         return self.user_id
-
-    @property
-    def sub_type(self) -> str:
-        return "add" if self.is_add else "remove"
-
-    @property
-    def code(self) -> str:
-        return self.likes[0].emoji_id if self.likes else "128051"
 
 
 class EssenceEvent(NoticeEvent):
