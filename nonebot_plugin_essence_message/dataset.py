@@ -623,116 +623,58 @@ class DatabaseHandler:
                             break
             return results
 
-    async def sender_rank(self, group_ids: Sequence[int], sender_id):
+    @staticmethod
+    def _select_rank_results(
+        ranked_results: list[tuple[int, int, int]], target_index: int
+    ) -> list[tuple[int, int, int]]:
+        included_ranks = {rank for _, _, rank in ranked_results if rank <= 5}
+        if target_index >= 0:
+            included_ranks.add(ranked_results[target_index][2])
+            if target_index > 0:
+                included_ranks.add(ranked_results[target_index - 1][2])
+            if target_index < len(ranked_results) - 1:
+                included_ranks.add(ranked_results[target_index + 1][2])
+        return [result for result in ranked_results if result[2] in included_ranks]
+
+    async def _rank_by_column(
+        self,
+        group_ids: Sequence[int],
+        target_id: int,
+        column: Literal["sender_id", "operator_id"],
+    ) -> list[tuple[int, int, int]]:
         group_query, groups = self._group_query(group_ids)
         async with aiosqlite.connect(self.db_path, timeout=5) as conn:
             await conn.execute("PRAGMA synchronous=NORMAL;")
             cursor = await conn.execute(
-                f"""SELECT sender_id, COUNT(*) as count
+                f"""SELECT {column}, COUNT(*) as count
                    FROM essence_data
                    WHERE {group_query}
-                   GROUP BY sender_id""",
+                   GROUP BY {column}""",
                 groups,
             )
-            all_sender_counts = await cursor.fetchall()
+            counts = await cursor.fetchall()
 
-        if not all_sender_counts:
+        if not counts:
             return []
-        sorted_sender_counts = sorted(
-            all_sender_counts, key=lambda item: item[1], reverse=True
-        )
-        ranked_results = []
+        sorted_counts = sorted(counts, key=lambda item: item[1], reverse=True)
+        ranked_results: list[tuple[int, int, int]] = []
         prev_count = -1
         rank_value = 0
-        sender_index_in_ranked = -1
-
-        for i, (user_id, count) in enumerate(sorted_sender_counts):
-            current_position = i + 1
+        target_index = -1
+        for i, (user_id, count) in enumerate(sorted_counts):
             if count != prev_count:
-                rank_value = current_position
+                rank_value = i + 1
             ranked_results.append((user_id, count, rank_value))
             prev_count = count
-            if user_id == sender_id:
-                sender_index_in_ranked = i
+            if user_id == target_id:
+                target_index = i
+        return self._select_rank_results(ranked_results, target_index)
 
-        users_to_include_ids = set()
-        for user_id, count, rank in ranked_results:
-            if rank <= 5:
-                users_to_include_ids.add(user_id)
-
-        users_to_include_ids.add(sender_id)
-        if sender_index_in_ranked != -1:
-            if sender_index_in_ranked > 0:
-                users_to_include_ids.add(ranked_results[sender_index_in_ranked - 1][0])
-            if sender_index_in_ranked < len(ranked_results) - 1:
-                users_to_include_ids.add(ranked_results[sender_index_in_ranked + 1][0])
-
-        final_results = []
-        for user_id, count, rank in ranked_results:
-            if user_id in users_to_include_ids:
-                final_results.append((user_id, count, rank))
-
-        final_results.sort(key=lambda item: item[2])
-        return final_results
+    async def sender_rank(self, group_ids: Sequence[int], sender_id):
+        return await self._rank_by_column(group_ids, sender_id, "sender_id")
 
     async def operator_rank(self, group_ids: Sequence[int], sender_id):
-        user_to_find_id = sender_id
-        group_query, groups = self._group_query(group_ids)
-        async with aiosqlite.connect(self.db_path, timeout=5) as conn:
-            await conn.execute("PRAGMA synchronous=NORMAL;")
-            cursor = await conn.execute(
-                f"""SELECT operator_id, COUNT(*) as count
-                   FROM essence_data
-                   WHERE {group_query}
-                   GROUP BY operator_id""",
-                groups,
-            )
-            all_operator_counts = await cursor.fetchall()
-
-        if not all_operator_counts:
-            return []
-        sorted_operator_counts = sorted(
-            all_operator_counts, key=lambda item: item[1], reverse=True
-        )
-        ranked_results = []
-        prev_count = -1
-        rank_value = 0
-        operator_index_in_ranked = -1
-        for i, (user_id, count) in enumerate(sorted_operator_counts):
-            current_position = i + 1
-
-            if count != prev_count:
-                rank_value = current_position
-
-            ranked_results.append((user_id, count, rank_value))
-            prev_count = count
-
-            if user_id == user_to_find_id:
-                operator_index_in_ranked = i
-        users_to_include_ids = set()
-
-        for user_id, count, rank in ranked_results:
-            if rank <= 5:
-                users_to_include_ids.add(user_id)
-
-        users_to_include_ids.add(user_to_find_id)
-        if operator_index_in_ranked != -1:
-            if operator_index_in_ranked > 0:
-                users_to_include_ids.add(
-                    ranked_results[operator_index_in_ranked - 1][0]
-                )
-            if operator_index_in_ranked < len(ranked_results) - 1:
-                users_to_include_ids.add(
-                    ranked_results[operator_index_in_ranked + 1][0]
-                )
-        final_results = []
-        for user_id, count, rank in ranked_results:
-            if user_id in users_to_include_ids:
-                final_results.append((user_id, count, rank))
-
-        final_results.sort(key=lambda item: item[2])
-
-        return final_results
+        return await self._rank_by_column(group_ids, sender_id, "operator_id")
 
     async def export_group_data(
         self, group_ids: Sequence[int], requested_group_id: int
