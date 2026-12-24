@@ -144,7 +144,10 @@ def build_query_from_args(
         else None
     )
     if last_value is not None:
-        from_time = int((datetime.now() - parse_duration(last_value)).timestamp())
+        try:
+            from_time = int((datetime.now() - parse_duration(last_value)).timestamp())
+        except OverflowError as error:
+            raise QueryValidationError("相对时长过大") from error
 
     exact = get_value(prefix + "exact") is not None
     use_regex = get_value(prefix + "regex") is not None
